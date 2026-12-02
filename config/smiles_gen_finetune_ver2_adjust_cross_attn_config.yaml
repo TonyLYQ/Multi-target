@@ -45,13 +45,13 @@ training:
   per_device_eval_batch_size: 64
   gradient_accumulation_steps: 1
   gpt_learning_rate: 1.0e-5
-  cross_attention_learning_rate: 1.0e-4
-  target_encoder_learning_rate: 1.0e-4
+  cross_attention_learning_rate: 5.0e-5
+  target_encoder_learning_rate: 5.0e-5
   betas: [0.9, 0.95]
   eps: 1.0e-8
-  weight_decay: 0.01
+  weight_decay: 0.02
   max_epochs: 100
-  warmup_ratio: 0.05
+  warmup_ratio: 0.08
   max_grad_norm: 1.0
   mixed_precision: bf16
   num_workers: 0
