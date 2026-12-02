@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -21,6 +21,36 @@ class TargetSetEncoderConfig:
     ffn_dim: int | None = None
     dropout: float = 0.1
     layer_norm_epsilon: float = 1e-5
+    resampler_self_attention: bool = False
+    set_mode: str = "self_attention"
+    use_protein_slot_embedding: bool = False
+    summary_dropout: float = 0.0
+
+    @classmethod
+    def from_mapping(cls, config: Mapping[str, Any]) -> TargetSetEncoderConfig:
+        ffn_dim = config.get("ffn_dim", cls.ffn_dim)
+        return cls(
+            input_dim=int(config.get("input_dim", cls.input_dim)),
+            hidden_dim=int(config.get("hidden_dim", cls.hidden_dim)),
+            protein_queries=int(config.get("protein_queries", cls.protein_queries)),
+            set_queries=int(config.get("set_queries", cls.set_queries)),
+            protein_layers=int(config.get("protein_layers", cls.protein_layers)),
+            set_layers=int(config.get("set_layers", cls.set_layers)),
+            num_heads=int(config.get("num_heads", cls.num_heads)),
+            ffn_dim=None if ffn_dim is None else int(ffn_dim),
+            dropout=float(config.get("dropout", cls.dropout)),
+            layer_norm_epsilon=float(
+                config.get("layer_norm_epsilon", cls.layer_norm_epsilon)
+            ),
+            resampler_self_attention=config.get(
+                "resampler_self_attention", cls.resampler_self_attention
+            ),
+            set_mode=config.get("set_mode", cls.set_mode),
+            use_protein_slot_embedding=config.get(
+                "use_protein_slot_embedding", cls.use_protein_slot_embedding
+            ),
+            summary_dropout=config.get("summary_dropout", cls.summary_dropout),
+        )
 
     def __post_init__(self) -> None:
         if self.input_dim <= 0 or self.hidden_dim <= 0:
@@ -37,14 +67,26 @@ class TargetSetEncoderConfig:
             raise ValueError("ffn_dim must be positive when provided")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1)")
+        if not isinstance(self.resampler_self_attention, bool):
+            raise ValueError("resampler_self_attention must be a boolean")
+        if self.set_mode not in ("self_attention", "summary_cross_attention"):
+            raise ValueError("set_mode must be self_attention or summary_cross_attention")
+        if not isinstance(self.use_protein_slot_embedding, bool):
+            raise ValueError("use_protein_slot_embedding must be a boolean")
+        if (
+            isinstance(self.summary_dropout, bool)
+            or not isinstance(self.summary_dropout, (int, float))
+            or not 0.0 <= self.summary_dropout <= 1.0
+        ):
+            raise ValueError("summary_dropout must be a number in [0, 1]")
 
 
 @dataclass
 class TargetSetEncoderOutput:
     """Padded target-set encoding and masks.
 
-    A True value in either mask marks a real token. Padded protein-token rows in
-    both hidden-state tensors are zero.
+    A True value in either mask marks a visible token. Padded protein tokens
+    and dropped summary tokens are zero in the hidden states.
     """
 
     last_hidden_state: torch.Tensor
@@ -55,8 +97,14 @@ class TargetSetEncoderOutput:
     target_counts: torch.LongTensor
 
 
-class ProteinCrossAttentionBlock(nn.Module):
-    def __init__(self, config: TargetSetEncoderConfig) -> None:
+class _LatentCrossAttentionBlock(nn.Module):
+    def __init__(
+        self,
+        config: TargetSetEncoderConfig,
+        *,
+        memory_dim: int,
+        latent_self_attention: bool,
+    ) -> None:
         super().__init__()
         ffn_dim = config.ffn_dim or 4 * config.hidden_dim
 
@@ -65,18 +113,30 @@ class ProteinCrossAttentionBlock(nn.Module):
             eps=config.layer_norm_epsilon,
         )
         self.memory_norm = nn.LayerNorm(
-            config.input_dim,
+            memory_dim,
             eps=config.layer_norm_epsilon,
         )
         self.cross_attention = nn.MultiheadAttention(
             embed_dim=config.hidden_dim,
             num_heads=config.num_heads,
             dropout=config.dropout,
-            kdim=config.input_dim,
-            vdim=config.input_dim,
+            kdim=memory_dim,
+            vdim=memory_dim,
             batch_first=True,
         )
         self.attention_dropout = nn.Dropout(config.dropout)
+        self.self_attention = None
+        if latent_self_attention:
+            self.self_attention_norm = nn.LayerNorm(
+                config.hidden_dim,
+                eps=config.layer_norm_epsilon,
+            )
+            self.self_attention = nn.MultiheadAttention(
+                embed_dim=config.hidden_dim,
+                num_heads=config.num_heads,
+                dropout=config.dropout,
+                batch_first=True,
+            )
         self.ffn_norm = nn.LayerNorm(
             config.hidden_dim,
             eps=config.layer_norm_epsilon,
@@ -92,19 +152,43 @@ class ProteinCrossAttentionBlock(nn.Module):
     def forward(
         self,
         latents: torch.Tensor,
-        residue_hidden_states: torch.Tensor,
-        residue_attention_mask: torch.BoolTensor,
+        memory: torch.Tensor,
+        memory_attention_mask: torch.BoolTensor,
     ) -> torch.Tensor:
-        normalized_memory = self.memory_norm(residue_hidden_states)
+        normalized_memory = self.memory_norm(memory)
         attention_output, _ = self.cross_attention(
             query=self.query_norm(latents),
             key=normalized_memory,
             value=normalized_memory,
-            key_padding_mask=~residue_attention_mask,
+            key_padding_mask=~memory_attention_mask,
             need_weights=False,
         )
         latents = latents + self.attention_dropout(attention_output)
+        if self.self_attention is not None:
+            normalized = self.self_attention_norm(latents)
+            attention_output, _ = self.self_attention(
+                normalized, normalized, normalized, need_weights=False
+            )
+            latents = latents + self.attention_dropout(attention_output)
         return latents + self.ffn(self.ffn_norm(latents))
+
+
+class ProteinCrossAttentionBlock(_LatentCrossAttentionBlock):
+    def __init__(self, config: TargetSetEncoderConfig) -> None:
+        super().__init__(
+            config,
+            memory_dim=config.input_dim,
+            latent_self_attention=config.resampler_self_attention,
+        )
+
+
+class SummaryCrossAttentionBlock(_LatentCrossAttentionBlock):
+    def __init__(self, config: TargetSetEncoderConfig) -> None:
+        super().__init__(
+            config,
+            memory_dim=config.hidden_dim,
+            latent_self_attention=True,
+        )
 
 
 class ProteinLatentResampler(nn.Module):
@@ -222,10 +306,9 @@ class TargetSetEncoder(nn.Module):
         [batch_size, set_queries + max_target_count * protein_queries, hidden_dim].
         Its matching attention_mask must be passed to downstream cross-attention.
 
-    No protein-order positional embedding is used. Summary queries can read all
-    summary and protein tokens. Protein tokens can read all protein tokens, but
-    cannot read summary queries, so summary information is never written back
-    into the protein-token path.
+    Proteins can share a within-protein slot embedding. In self_attention mode,
+    protein tokens can read other proteins. In summary_cross_attention mode,
+    the set layers update only the summary tokens.
     """
 
     def __init__(self, config: TargetSetEncoderConfig | None = None) -> None:
@@ -235,15 +318,24 @@ class TargetSetEncoder(nn.Module):
         self.summary_queries = nn.Parameter(
             torch.empty(self.config.set_queries, self.config.hidden_dim)
         )
+        summary_only = self.config.set_mode == "summary_cross_attention"
+        layer_type = SummaryCrossAttentionBlock if summary_only else TargetSetSelfAttentionBlock
+        has_set_layers = not summary_only or self.config.set_queries > 0
         self.set_layers = nn.ModuleList(
-            TargetSetSelfAttentionBlock(self.config)
-            for _ in range(self.config.set_layers)
+            layer_type(self.config)
+            for _ in range(self.config.set_layers if has_set_layers else 0)
         )
-        self.output_norm = nn.LayerNorm(
-            self.config.hidden_dim,
-            eps=self.config.layer_norm_epsilon,
+        self.output_norm = (
+            nn.LayerNorm(self.config.hidden_dim, eps=self.config.layer_norm_epsilon)
+            if has_set_layers else nn.Identity()
         )
         nn.init.normal_(self.summary_queries, mean=0.0, std=0.02)
+        self.protein_slot_embedding = None
+        if self.config.use_protein_slot_embedding:
+            self.protein_slot_embedding = nn.Parameter(
+                torch.empty(self.config.protein_queries, self.config.hidden_dim)
+            )
+            nn.init.normal_(self.protein_slot_embedding, mean=0.0, std=0.02)
 
     @property
     def device(self) -> torch.device:
@@ -329,6 +421,10 @@ class TargetSetEncoder(nn.Module):
         protein_hidden_states: torch.Tensor,
         target_counts: list[int],
     ) -> tuple[torch.Tensor, torch.BoolTensor, torch.LongTensor]:
+        if self.protein_slot_embedding is not None:
+            protein_hidden_states = protein_hidden_states + self.protein_slot_embedding.to(
+                dtype=protein_hidden_states.dtype
+            )
         split_sets = torch.split(protein_hidden_states, target_counts, dim=0)
         padded_sets = pad_sequence(split_sets, batch_first=True)
         batch_size, max_target_count = padded_sets.shape[:2]
@@ -388,6 +484,14 @@ class TargetSetEncoder(nn.Module):
             -1,
             -1,
         )
+        summary_only = self.config.set_mode == "summary_cross_attention"
+        if summary_only:
+            for layer in self.set_layers:
+                summary_hidden_states = layer(
+                    summary_hidden_states, protein_hidden_states, protein_attention_mask
+                )
+            summary_hidden_states = self.output_norm(summary_hidden_states)
+
         hidden_states = torch.cat(
             (summary_hidden_states, protein_hidden_states),
             dim=1,
@@ -402,17 +506,26 @@ class TargetSetEncoder(nn.Module):
             (summary_attention_mask, protein_attention_mask),
             dim=1,
         )
-        structural_attention_mask = self._build_structural_attention_mask(
-            hidden_states.size(1)
-        )
-
-        for layer in self.set_layers:
-            hidden_states = layer(
-                hidden_states,
-                attention_mask,
-                structural_attention_mask,
+        if not summary_only:
+            structural_attention_mask = self._build_structural_attention_mask(
+                hidden_states.size(1)
             )
-        hidden_states = self.output_norm(hidden_states)
+            for layer in self.set_layers:
+                hidden_states = layer(
+                    hidden_states,
+                    attention_mask,
+                    structural_attention_mask,
+                )
+            hidden_states = self.output_norm(hidden_states)
+
+        if self.training and self.config.set_queries and self.config.summary_dropout:
+            # One draw per sample keeps or drops the whole summary prefix.
+            keep_summary = (
+                torch.rand(batch_size, 1, device=self.device) >= self.config.summary_dropout
+            )
+            attention_mask = torch.cat(
+                (summary_attention_mask & keep_summary, protein_attention_mask), dim=1
+            )
         hidden_states = hidden_states.masked_fill(
             ~attention_mask.unsqueeze(-1),
             0.0,

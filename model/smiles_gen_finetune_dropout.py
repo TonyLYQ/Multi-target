@@ -10,7 +10,7 @@ import os
 import random
 import sys
 from array import array
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -821,24 +821,7 @@ def build_joint_model(
         num_cross_attention_layers=num_cross_attention_layers,
     )
 
-    target_encoder_config = TargetSetEncoderConfig(
-        input_dim=int(target_config.get("input_dim", 2560)),
-        hidden_dim=int(target_config.get("hidden_dim", 768)),
-        protein_queries=int(target_config.get("protein_queries", 128)),
-        set_queries=int(target_config.get("set_queries", 32)),
-        protein_layers=int(target_config.get("protein_layers", 4)),
-        set_layers=int(target_config.get("set_layers", 4)),
-        num_heads=int(target_config.get("num_heads", 12)),
-        ffn_dim=(
-            None
-            if target_config.get("ffn_dim") is None
-            else int(target_config["ffn_dim"])
-        ),
-        dropout=float(target_config.get("dropout", 0.1)),
-        layer_norm_epsilon=float(
-            target_config.get("layer_norm_epsilon", 1e-5)
-        ),
-    )
+    target_encoder_config = TargetSetEncoderConfig.from_mapping(target_config)
     if target_encoder_config.hidden_dim != smiles_model.config.n_embd:
         raise ValueError(
             "Target encoder hidden_dim must equal the pretrained GPT n_embd: "
@@ -1216,6 +1199,9 @@ def resolve_config(
     max_length: int,
 ) -> dict[str, Any]:
     resolved = copy.deepcopy(config)
+    resolved["target_encoder"] = asdict(
+        TargetSetEncoderConfig.from_mapping(config.get("target_encoder", {}))
+    )
     resolved["resolved_pretrained"] = {
         "config_path": str(pretrained_config_path),
         "checkpoint_path": str(pretrained_checkpoint_path),
