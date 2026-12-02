@@ -6,6 +6,7 @@ Sequence scores include EOS, exclude BOS/padding, and average over real tokens.
 Only PP and MTD are positive generation targets. Negative conditions participate
 only in softplus ranking. Each mixed micro-batch uses one model forward/backward.
 Run --check-data to validate data/dependencies without allocating the full model.
+Run --overwrite to archive an existing output directory and start a fresh run.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import random
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -506,12 +508,35 @@ def save_data_audit(output, payload, audit, excluded):
     atomic_torch_save(torch.tensor(excluded, dtype=torch.long), directory / "excluded_mtd_replay_indices.pt")
 
 
+def archive_existing_output(output: Path, protected_paths) -> Path | None:
+    """Move a previous run aside; never delete it or move any training inputs."""
+    resolved = output.resolve()
+    for protected in protected_paths:
+        if Path(protected).resolve().is_relative_to(resolved):
+            raise ValueError(f"Cannot overwrite output containing a training input: {protected}")
+    if output.is_symlink():
+        raise ValueError("--overwrite requires an ordinary output directory, not a symlink")
+    if not output.exists():
+        return None
+    if not output.is_dir():
+        raise ValueError(f"Output path is not a directory: {output}")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = output.with_name(f"{output.name}.backup-{stamp}")
+    output.rename(backup)
+    return backup
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config/smiles_gen_contrastive_secondary_finetune_config.yaml"))
-    parser.add_argument("--resume", type=Path, help="Resume a full SECONDARY latest.pt or best.pt")
+    run_mode = parser.add_mutually_exclusive_group()
+    run_mode.add_argument("--resume", type=Path, help="Resume a full SECONDARY latest.pt or best.pt")
+    run_mode.add_argument("--overwrite", action="store_true",
+                          help="Start fresh from first-stage weights; archive the entire old output directory to a timestamped sibling")
     parser.add_argument("--check-data", action="store_true", help="Read-only data/config/protein checks; do not load model weights")
     args = parser.parse_args(argv)
+    if args.check_data and args.overwrite:
+        parser.error("--check-data is read-only and cannot be combined with --overwrite")
     config = load_yaml(project_path(args.config))
     tc, dc = config["training"], config["data"]
     validate_training_config(tc)
@@ -525,6 +550,16 @@ def main(argv=None):
         output = project_path(tc["output_dir"])
         if output.resolve() == source.resolve():
             raise ValueError("Secondary output_dir must differ from first-stage model directory")
+        protected_paths = [source, project_path(args.config)] + [
+            project_path(dc[key]) for key in (
+                "contrastive_csv_path", "mtd_csv_path", "mtd_split_index_path",
+                "mtd_protein_manifest_path", "protein_dir", "vocab_path",
+            ) if dc.get(key)
+        ]
+        if args.overwrite:
+            for protected in protected_paths:
+                if protected.resolve().is_relative_to(output.resolve()):
+                    raise ValueError(f"Cannot overwrite output containing a training input: {protected}")
         first = load_yaml(source / section["resolved_config"])
         model_config = copy.deepcopy(first["resolved_pretrained"]["model"])
         # Legacy first-stage config has no count: it used cross-attention in ALL layers.
@@ -556,16 +591,22 @@ def main(argv=None):
             raise ValueError("Resume data differs from checkpoint")
         if args.resume and checkpoint["config"]["training"] != tc:
             raise ValueError("Resume training settings differ from checkpoint")
-        if rank == 0:
-            if not args.resume and (output / "checkpoints/latest.pt").exists():
-                raise ValueError("Output already has checkpoints; use --resume or a fresh output_dir")
-            save_data_audit(output, *audit_bundle)
-        del audit_bundle
-        barrier(distributed)
+        if not args.resume and not args.overwrite and (output / "checkpoints/latest.pt").exists():
+            raise ValueError("Output already has checkpoints; use --resume, --overwrite, or a fresh output_dir")
         model = build_joint_model(tokenizer, {"model": model_config}, first["target_encoder"], count)
         model.load_state_dict(checkpoint.get("model_state_dict", checkpoint), strict=True)
         model.smiles_model.gpt2.config.use_cache = False
         model.to(device)
+        # Archive only after data and model loading have succeeded. All ranks wait
+        # before reading/writing any files belonging to the new secondary run.
+        if rank == 0:
+            if args.overwrite:
+                backup = archive_existing_output(output, protected_paths)
+                if backup is not None:
+                    print_main(f"Archived previous output to {backup}; starting a fresh secondary run.", rank)
+            save_data_audit(output, *audit_bundle)
+        del audit_bundle
+        barrier(distributed)
         optimizer = build_optimizer(model, tc)
         sampler = MixedBatchSampler(splits["spri"]["train"].tolist(), splits["mtd"]["train"].tolist(),
                                     len(dataset.contrastive), tc["contrastive_batch_size"], tc["mtd_batch_size"],
